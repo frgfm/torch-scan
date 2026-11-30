@@ -44,9 +44,8 @@ PyTorch thread; override `device`, `seed` and `threads` at the top level. Floati
 
 ## Fixed input cases
 
-Use a named `cases` object for a small set of input recipes or saved samples. For example, a classifier with a
-fixed execution path can benchmark generated tensors at the input sizes it serves. Use saved, preprocessed samples
-to exercise behavior that depends on image content, such as a detector's output filtering.
+Use `cases` for a small set of named inputs. Generate tensors to test classifier input sizes. Use saved samples
+when content affects execution, such as a detector filtering different numbers of boxes.
 
 ```json
 {
@@ -62,33 +61,21 @@ to exercise behavior that depends on image content, such as a detector's output 
 }
 ```
 
-Run this manifest with the same Python API or CLI command. Each case accepts only `args`/`kwargs` descriptors or
-one saved `inputs` file. Paths remain relative to the manifest. The original model, checkpoint, FP32 execution,
-seed, threads, numerical limits and timing/memory settings are shared. Supply batch size one in every case.
-The manifest must contain at least one case. Use unique JSON keys and finite numbers. Cases cannot override models,
-settings or checks.
+Use the same Python API or CLI. Supply at least one case and use unique JSON keys and finite numbers. Each case
+supplies batch-one `args`/`kwargs` recipes or one `inputs` path relative to the manifest. Models and settings are shared.
 
-Every case runs independently in fresh workers, including cases after a rejection. A saved input that is missing or
-unreadable at setup marks only its case inconclusive. Each comparison uses its own fixed outputs from the original
-model, even with `--baseline-model`. Any `discard` discards the set. Otherwise any
-`inconclusive` keeps the set inconclusive. Only all `keep` results produce `keep`; probes return `measured` only
-when every case is measured. Gains on one case never offset a loss on another. An unchecked memory ceiling in any
-case prevents acceptance. Without numerical ceilings, all cases retain report-only fidelity semantics.
+Cases run in fresh workers. Each uses the original model's output as its numerical reference. A failed initial
+output check stops timing for that case. An unreadable saved input at setup marks its case `inconclusive`. Both
+leave the other cases eligible to run. Any `discard` discards the set, then any `inconclusive` blocks `keep`.
+Only all keeps produce `keep`. A probe returns `measured` when all cases were measured.
 
-The combined `report.json` contains `cases.<name>` with the decision, reasons, feedback and `report` path
-for each input. Follow that path for full evidence. Each `case-N/` directory retains the existing JSON, HTML,
-raw trials, confirmation, output errors and logs.
-Latency, scoped memory and errors remain separate for each case; unavailable or unmeasured evidence stays explicit.
-Initial output failures stop that case before timing, as in single-case evaluation. CLI output includes per-case
-decisions, feedback and report paths. Single-case contracts and their report layout remain supported.
+The CLI and combined `report.json` summarize each case under `cases.<name>`, including latency, scoped memory and
+numerical errors where available. Follow its `report` path for full JSON, HTML, trials and logs in `case-N/`.
+Single-case contracts keep their existing layout.
 
-TorchScan inspects each distinct model reference in a separate worker and reuses the result across cases.
-One shared identity set covers the manifest, model sources, checkpoint, readable saved inputs, declared `files`
-and generated reference outputs. Files are checked between workers and cases; changed files cannot be rehashed
-as a fresh experiment halfway through the set. Preserve these identities across attempts, except for the edited
-candidate source. Caller paths are hashed too, so retargeting a symlink to changed content invalidates the run.
-Only declared dependencies are covered. Dataset loaders, training, precision search and scheduling
-are outside this interface.
+An isolated inspection pins each model reference once for the set. Workers verify the manifest, sources,
+checkpoint, declared `files`, readable inputs and fixed outputs. Retargeting a symlink to changed content
+invalidates the run. Dataset loaders, training, precision search and scheduling remain outside this interface.
 
 ## Checks and acceptance
 

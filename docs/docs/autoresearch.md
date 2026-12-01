@@ -24,12 +24,60 @@ An optional `checkpoint` loads a local state dict with `weights_only=True`.
 
 Use `args`/`kwargs` descriptors or `"inputs": "inputs.pt"`, saved with
 `torch.save({"args": (sample,), "kwargs": {...}}, "inputs.pt")`. Paths are relative to the contract.
-Descriptors accept `shape`, `dtype`, `fill` and integer `low`/`high` bounds; dtypes are float32, int64, int32 or bool.
+Descriptors accept `shape` and `dtype` (float32 by default, or int64, int32 or bool). Use one of these recipes:
+
+| Recipe | Descriptor fields in addition to `shape` |
+| --- | --- |
+| Constant tensor | `"fill": 0` for zeros, `"fill": 1` for ones, or another constant |
+| Normal FP32 samples | `"distribution": "normal"`, optional `mean` (default 0) and positive `std` (default 1) |
+| Uniform FP32 samples | `"distribution": "uniform"`, optional `low` (default 0) and `high` (default 1), with `low < high` |
+| Uniform integer samples | `"dtype": "int64"` or `"int32"`, with integer `low` (inclusive) and `high` (exclusive) |
+
+Float descriptors without recipe fields use the standard normal distribution. Each case resets the contract seed,
+then draws its random inputs in order. An implementation receives the same draws as its comparison partner on the
+same device. Repeating a recipe at the same position in two otherwise identical cases repeats the sample.
 Nested containers and scalar arguments are supported. Supply batch size one on your model's batch axis;
 TorchScan does not infer axes. Saved tensors retain their data and are never interpreted as descriptors.
 
 Calls use `eval()` and inference mode, with autocast and CUDA TF32 disabled. Defaults are CPU, seed 0 and one
 PyTorch thread; override `device`, `seed` and `threads` at the top level. Floating inputs and model state must be FP32.
+
+## Fixed input cases
+
+Use `cases` for a small set of named inputs. Generate tensors to test classifier input sizes. Use saved samples
+when content affects execution, such as a detector filtering different numbers of boxes.
+
+```json
+{
+  "model": "torchvision.models:resnet18",
+  "model_kwargs": {"weights": null},
+  "seed": 42,
+  "cases": {
+    "classifier-224": {"args": [{"shape": [1, 3, 224, 224], "distribution": "normal"}]},
+    "classifier-320": {"args": [{"shape": [1, 3, 320, 320], "distribution": "uniform", "low": -1, "high": 1}]},
+    "saved-sample": {"inputs": "inputs.pt"}
+  },
+  "check": {"absolute_error": {"mean": 0.0001, "p99": 0.001}}
+}
+```
+
+Use the same Python API or CLI. Supply at least one case and use unique JSON keys and finite numbers. Each case
+supplies batch-one `args`/`kwargs` recipes or one `inputs` path relative to the manifest. Models and settings are shared.
+
+Cases run in fresh workers. Each uses the original model's output as its numerical reference. A failed initial
+output check stops timing for that case. An unreadable saved input at setup marks its case `inconclusive`. Both
+leave the other cases eligible to run. Any `discard` discards the set, then any `inconclusive` blocks `keep`.
+Only all keeps produce `keep`. A probe returns `measured` when all cases were measured.
+
+The CLI and combined `report.json` summarize each case under `cases.<name>`, including latency, scoped memory and
+numerical errors where available. Follow its `report` path for full JSON, HTML, trials and logs in `case-N/`.
+Single-case contracts keep their existing layout.
+
+An isolated inspection pins each model reference once for the set. Workers verify the manifest, sources,
+checkpoint, declared `files`, readable inputs and fixed outputs. Retargeting a symlink to changed content
+invalidates the run. Dataset loaders, training, precision search and scheduling remain outside this interface.
+
+## Checks and acceptance
 
 Each floating output reports mean, median, p90, p95, p99, maximum and count of absolute errors against the original
 model. Selected `check.absolute_error` ceilings apply separately to every output tensor; p99 can permit outliers.

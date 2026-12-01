@@ -75,6 +75,7 @@ testpaths = ["tests/"]
 
 [tool.coverage.run]
 source = ["torchscan"]
+patch = ["subprocess"]
 
 [tool.lint-my-headers]
 owner = "François-Guillaume Fernandez"

@@ -39,11 +39,12 @@ class Stateful(torch.nn.Module):
 def warmed(): return Stateful(2)
 def measured(): return Stateful(3)
 """)
+    if not updates.keys() & {"args", "kwargs", "inputs", "cases"}:
+        updates["args"] = [{"shape": [1, 4]}]
     path = tmp_path / "workload.json"
     path.write_text(
         json.dumps({
             "model": "models.py:baseline",
-            "args": [{"shape": [1, 4]}],
             "settings": {"trials": 2, "warmup": 0, "min_run_time": 0.001, "min_repeats": 2, "min_improvement": 0.99},
             **updates,
         })
@@ -121,9 +122,6 @@ def test_saved_inputs_and_integer_descriptors(tmp_path):
         _tensor({"shape": [1, 8], "dtype": "int64"}, "cpu")
     torch.save({"args": (torch.ones(1, 4),)}, tmp_path / "inputs.pt")
     path = workload(tmp_path, inputs="inputs.pt")
-    contract = json.loads(path.read_text())
-    contract.pop("args")
-    path.write_text(json.dumps(contract))
     report = autoresearch.evaluate_model(path, output=tmp_path / "run")
     assert report["decision"] == "measured", report["reasons"]
     assert str(tmp_path / "inputs.pt") in report["identities"]
@@ -134,6 +132,34 @@ def test_saved_inputs_and_integer_descriptors(tmp_path):
 def test_fp32_input_contract(dtype):
     with pytest.raises(ValueError, match="FP32"):
         _tensor(torch.ones(1, dtype=dtype), "cpu", descriptors=False)
+
+
+def test_seeded_float_distributions():
+    shape = {"shape": [1, 32_768]}
+    torch.manual_seed(42)
+    legacy = torch.randn(shape["shape"], dtype=torch.float32)
+    for options in ({}, {"distribution": "normal"}):
+        torch.manual_seed(42)
+        assert torch.equal(_tensor(shape | options, "cpu"), legacy)
+    normal = _tensor(shape | {"distribution": "normal", "mean": 2, "std": 0.5}, "cpu")
+    assert normal.mean().item() == pytest.approx(2, abs=0.02)
+    assert normal.std().item() == pytest.approx(0.5, abs=0.02)
+    uniform = _tensor(shape | {"distribution": "uniform", "low": -2, "high": 3}, "cpu")
+    assert -2 <= uniform.min() < uniform.max() < 3
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"distribution": "uniform", "std": 1},
+        {"fill": 1, "distribution": "normal"},
+        {"std": 0},
+        {"distribution": "uniform", "low": 2, "high": 1},
+    ],
+)
+def test_invalid_float_recipe(options):
+    with pytest.raises(ValueError):
+        _tensor({"shape": [1, 4], **options}, "cpu")
 
 
 def test_stale_bytecode_and_mid_run_source_changes_are_not_accepted(tmp_path):
@@ -191,7 +217,7 @@ def test_confirmation_failure_overrides_tentative_keep(monkeypatch, tmp_path):
 
     def worker(request, artifact, _timeout):
         if request["mode"] == "inspect":
-            return {"settings": autoresearch._settings(json.loads(path.read_text())), "files": []}
+            return {"settings": autoresearch._settings(json.loads(path.read_text())), "files": [], "sources": []}
         if request["mode"] == "reference":
             Path(request["reference_outputs"]).write_bytes(b"reference")
             return {}
@@ -240,3 +266,99 @@ def test_latency_and_memory_gates(after, label, memory, changes, decision):
         "context_changes": changes,
     }
     assert autoresearch._decide([trial, trial], {"min_improvement": 0.03, "max_memory_bytes": 100})[0] == decision
+
+
+def test_cli_evaluates_each_case(tmp_path, monkeypatch, capsys):
+    # Both model directories provide a local module with the same name.
+    for name, kind in (("original", "Identity"), ("candidate", "ReLU")):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "model.py").write_text("from layers import factory\n")
+        (directory / "layers.py").write_text(f"import torch\ndef factory(): return torch.nn.{kind}()\n")
+    torch.save({"args": (-torch.ones(1, 4),)}, tmp_path / "negative.pt")
+    path = workload(
+        tmp_path,
+        model="original/model.py:factory",
+        cases={
+            "missing": {"inputs": "missing.pt"},
+            "negative": {"inputs": "negative.pt"},
+            "positive": {"args": [{"shape": [1, 4], "distribution": "uniform"}]},
+        },
+        check={"absolute_error": {"max": 0}},
+    )
+    args = [str(path), "--output", str(tmp_path / "run"), "--candidate-model", "candidate/model.py:factory"]
+    monkeypatch.setattr(autoresearch.sys, "argv", ["autoresearch", *args])
+    autoresearch.main()
+    summary = json.loads(capsys.readouterr().out)
+    cases = summary["cases"]
+    assert summary["decision"] == cases["negative"]["decision"] == "discard"
+    assert cases["missing"]["decision"] == "inconclusive"
+    assert "missing.pt" in cases["missing"]["reasons"][0]
+    assert cases["negative"]["feedback"]["after"]["output_errors"]["/"]["max"] == 1
+    assert cases["positive"]["feedback"]["after"]["latency_ms"] > 0
+    assert cases["positive"]["feedback"]["after"]["output_errors"]["/"]["max"] == 0
+    root = json.loads(Path(summary["report"]).read_text())
+    assert root["cases"] == cases
+    assert "trials" not in cases["positive"]
+    assert json.loads(Path(cases["positive"]["report"]).read_text())["trials"]
+
+
+@pytest.mark.parametrize("second", ["keep", "inconclusive"])
+def test_candidate_needs_all_cases_to_keep(tmp_path, monkeypatch, second):
+    path = workload(tmp_path, cases={"first": {"args": []}, "second": {"args": []}})
+    monkeypatch.setattr(
+        autoresearch, "_evaluate_case", MagicMock(side_effect=[{"decision": "keep"}, {"decision": second}])
+    )
+    report = autoresearch.evaluate_model(path, output=tmp_path / "run", candidate_model="models.py:candidate")
+    assert report["decision"] == second
+
+
+@pytest.mark.parametrize("name", ["workload.json", "models.py", "sample.pt"])
+def test_changes_between_cases_invalidate_the_experiment(tmp_path, monkeypatch, name):
+    path = workload(tmp_path, cases={"first": {"args": [{"shape": [1, 4]}]}, "second": {"inputs": "sample.pt"}})
+    torch.save({"args": (torch.ones(1, 4),)}, tmp_path / "sample.pt")
+    changed = tmp_path / name
+    if name != "workload.json":
+        if os.name != "posix":
+            pytest.skip("Needs symlink support")
+        changed.symlink_to(changed.rename(tmp_path / "original"))
+    run_worker = autoresearch._run_worker
+
+    def mutate(request, artifact, timeout):
+        if request["case"] == "second":
+            updated = changed.read_bytes() + b" "
+            if changed.is_symlink():
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(updated)
+                changed.unlink()
+                changed.symlink_to(replacement)
+            else:
+                changed.write_bytes(updated)
+        return run_worker(request, artifact, timeout)
+
+    monkeypatch.setattr(autoresearch, "_run_worker", mutate)
+    report = autoresearch.evaluate_model(path, output=tmp_path / "run")
+    assert report["cases"]["first"]["decision"] == "measured"
+    assert report["decision"] == "inconclusive"
+    assert "changed" in report["cases"]["second"]["reasons"][0]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"cases": {}',
+        '"cases": {"sample": {"seed": 1}}',
+        '"cases": {"sample": {"inputs": "sample.pt", "args": []}}',
+        '"args": [], "cases": {"sample": {"args": []}}',
+        '"cases": {"sample": {"args": []}, "sample": {"kwargs": {}}}',
+        '"cases": {"sample": {"args": [{"shape": [1, 4], "std": 1e999}]}}',
+        '"cases": {"sample": {"args": [{"shape": [1, 4], "std": NaN}]}}',
+    ],
+)
+def test_invalid_case_manifest(tmp_path, fields):
+    path = tmp_path / "workload.json"
+    path.write_text('{"model": "torch.nn:Identity", ' + fields + "}")
+    output = tmp_path / "run"
+    with pytest.raises(ValueError):
+        autoresearch.evaluate_model(path, output=output)
+    assert not output.exists()

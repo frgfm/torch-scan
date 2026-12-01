@@ -416,6 +416,7 @@ def _evaluate_case(
         _verify_files(identities)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         report["decision"], report["reasons"] = "inconclusive", [str(error)]
+        report["execution_error"] = True
     report["identities"] = identities.copy()
     _write(destination / "report.json", report)
     return report

@@ -108,4 +108,22 @@ The checked-in `examples/autoresearch/workload.json` and `models.py` demonstrate
 fusion without downloading weights. Install `.[model-test]`, then run the same command with
 `--candidate-model models.py:candidate` and the example contract.
 
+## Release control pack
+
+From a checkout with `.[model-test]` installed, run on an idle target:
+
+```shell
+python examples/autoresearch/control_pack.py --device cpu --output /tmp/torchscan-controls
+```
+
+Use a new output directory outside the checkout. Pass `--device cuda` to validate a GPU. A missing CUDA device
+is recorded as unvalidated. The pack covers ten identical-model controls, faster and incorrect FP32 toys, a
+compiled toy, and ResNet18 fusion. Toy outputs must match exactly. ResNet uses the ceilings in its workload file.
+
+The terminal shows each verdict. `summary.json` records the release gates for false keeps and wrong-output
+rejection. Exit 1 means a gate failed. Exit 2 means the run lacked required evidence or the requested CUDA device.
+`native.json` saves synchronized PyTorch samples and separates the compiled first call from warmed calls.
+Timing agreement is inconclusive when trials lack successful output checks or when medians differ by more than 20%.
+JSON and HTML reports for each run stay in the output directory with the contracts, hardware, and configuration.
+
 ::: torchscan.autoresearch.evaluate_model

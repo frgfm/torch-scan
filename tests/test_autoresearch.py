@@ -184,6 +184,7 @@ def test_worker_failure_after_result_publication_is_not_accepted(tmp_path):
         source.write("import atexit, os\natexit.register(os._exit, 7)\n")
     report = autoresearch.evaluate_model(path, output=tmp_path / "run")
     assert report["decision"] == "inconclusive"
+    assert report["execution_error"] is True
     assert "status 7" in report["reasons"][0]
 
 

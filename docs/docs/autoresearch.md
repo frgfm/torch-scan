@@ -121,8 +121,9 @@ is recorded as unvalidated. The pack covers ten identical-model controls, faster
 compiled toy, and ResNet18 fusion. Toy outputs must match exactly. ResNet uses the ceilings in its workload file.
 
 The terminal shows each verdict. `summary.json` records the release gates for false keeps and wrong-output
-rejection. A failed gate exits nonzero. Check for inconclusive gates as well. `native.json` saves synchronized
-PyTorch samples, flags timing differences over 20%, and separates the compiled first call from warmed calls.
+rejection. Exit 1 means a gate failed. Exit 2 means the run lacked required evidence or the requested CUDA device.
+`native.json` saves synchronized PyTorch samples and separates the compiled first call from warmed calls.
+Timing agreement is inconclusive when trials lack successful output checks or when medians differ by more than 20%.
 JSON and HTML reports for each run stay in the output directory with the contracts, hardware, and configuration.
 
 ::: torchscan.autoresearch.evaluate_model

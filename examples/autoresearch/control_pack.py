@@ -21,7 +21,6 @@ from torch.utils.benchmark import Timer
 
 from torchscan._model_workload import _factory, _tensor
 from torchscan.autoresearch import _write, evaluate_model
-from torchscan.benchmark import _synchronizer
 
 SETTINGS = {"trials": 3, "warmup": 5, "min_run_time": 0.2, "min_repeats": 5, "timeout": 300, "min_improvement": 0.03}
 CONTROL_COUNT = 10
@@ -58,10 +57,9 @@ def native_timing(contract: dict, reference: str) -> dict:
         with torch.autocast(device_type=device, enabled=False):
             return model(inputs)
 
-    _, synchronize = _synchronizer(torch.device(device))
-
     def clock() -> float:
-        synchronize()
+        if device == "cuda":
+            torch.cuda.synchronize()
         return time.perf_counter()
 
     start = clock()
@@ -92,21 +90,31 @@ def native_timing(contract: dict, reference: str) -> dict:
     }
 
 
+def checked_trials(report: dict) -> list[dict]:
+    """Return a complete comparison's trials, including any confirmation."""
+    trials = report["trials"] + ([report["confirmation"]] if report["confirmation"] else [])
+    if (
+        report.get("execution_error")
+        or report["output_error_policy"] != "enforced"
+        or len(report["trials"]) != SETTINGS["trials"]
+        or any(
+            trial["output_check"] != "passed"
+            or trial["latency_change"] == "unavailable"
+            or trial["context_changes"].keys() - {"model_reference"}
+            for trial in trials
+        )
+    ):
+        return []
+    return trials
+
+
 def release_gates(reports: dict) -> dict:
     """Keep incomplete controls distinct from passed release gates."""
     controls = [reports[f"identical-{index:02}"] for index in range(CONTROL_COUNT)]
     false_keeps = "inconclusive"
     if any(report["decision"] == "keep" for report in controls):
         false_keeps = "failed"
-    elif all(
-        len(report["trials"]) == SETTINGS["trials"]
-        and report["output_error_policy"] == "enforced"
-        and all(
-            trial["output_check"] == "passed" and trial["totals"]["latency"]["delta"] is not None
-            for trial in report["trials"]
-        )
-        for report in controls
-    ):
+    elif all(checked_trials(report) for report in controls):
         false_keeps = "passed"
     wrong = reports["incorrect"]
     checks = wrong.get("initial_checks", {})
@@ -155,7 +163,7 @@ def main() -> None:
         summary = {"cuda_gate": "unvalidated", "reason": "CUDA is unavailable."}
         _write(destination / "summary.json", summary)
         print(json.dumps(summary))  # ruff: ignore[print]
-        return
+        raise SystemExit(2)
     torch.set_num_threads(1)
     torch.set_default_dtype(torch.float32)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -197,12 +205,13 @@ def main() -> None:
                     timings[side] = native_timing(contract, reference)
                 except Exception as error:  # ruff: ignore[blind-except] -- Retain failed compiler/device evidence.
                     timings[side] = {"error": f"{type(error).__name__}: {error}"}
+                timings[side]["agreement"] = "inconclusive"
             native[name] = timings
             _write(destination / "native.json", native)
         report = reports[name] = evaluate_model(
             destination / recipe, candidate_model=candidate, output=destination / name
         )
-        trials = report["trials"] + ([report["confirmation"]] if report["confirmation"] else [])
+        trials = checked_trials(report)
         for side, timing in timings.items():
             latencies = [trial[side]["totals"]["latency"]["value"] for trial in trials]
             if latencies and all(latencies) and "median_seconds" in timing:
@@ -216,15 +225,21 @@ def main() -> None:
             json.dumps({"case": name, "decision": report["decision"], "reasons": report["reasons"]}),
             flush=True,
         )
+    timing_complete = all(checked_trials(report) for name, report in reports.items() if name != "incorrect") and all(
+        "relative_difference" in timing for timings in native.values() for timing in timings.values()
+    )
     summary = {
         "release_gates": release_gates(reports),
-        "cuda_gate": "unvalidated" if device != "cuda" else "measured",
+        "timing_evidence": "complete" if timing_complete else "inconclusive",
+        "cuda_gate": "measured" if device == "cuda" and timing_complete else "unvalidated",
         "decisions": {name: report["decision"] for name, report in reports.items()},
     }
     _write(destination / "summary.json", summary)
     print(json.dumps(summary))  # ruff: ignore[print]
     if "failed" in summary["release_gates"].values():
         raise SystemExit(1)
+    if not timing_complete or "inconclusive" in summary["release_gates"].values():
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

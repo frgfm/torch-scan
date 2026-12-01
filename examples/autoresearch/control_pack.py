@@ -19,8 +19,9 @@ from statistics import median
 import torch
 from torch.utils.benchmark import Timer
 
-from torchscan._model_workload import _factory
-from torchscan.autoresearch import evaluate_model
+from torchscan._model_workload import _factory, _tensor
+from torchscan.autoresearch import _write, evaluate_model
+from torchscan.benchmark import _synchronizer
 
 SETTINGS = {"trials": 3, "warmup": 5, "min_run_time": 0.2, "min_repeats": 5, "timeout": 300, "min_improvement": 0.03}
 CONTROL_COUNT = 10
@@ -36,47 +37,31 @@ class Redundant(torch.nn.Module):
         return inputs
 
 
-class Wrong(torch.nn.Module):
-    """Produce the right shape with deliberately incorrect values."""
-
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        """Shift every output beyond the zero error ceiling."""
-        return inputs.relu() + 1
-
-
 def compiled() -> torch.nn.Module:
     """Compile the redundant baseline with the default Inductor backend."""
     return torch.compile(Redundant(), fullgraph=True)
 
 
-def write_json(path: Path, value: object) -> None:
-    """Save raw evidence without non-finite JSON values."""
-    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-
 def native_timing(contract: dict, reference: str) -> dict:
     """Time the same calls directly with native PyTorch and synchronized boundaries."""
     device = contract["device"]
-    torch.set_num_threads(contract["threads"])
-    torch.set_default_dtype(torch.float32)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(contract["seed"])
     factory, _ = _factory(reference, Path.cwd())
     start = time.perf_counter()
     model = factory().eval().to(device)
     construction = time.perf_counter() - start
     torch.manual_seed(contract["seed"])
-    inputs = torch.randn(contract["args"][0]["shape"], dtype=torch.float32, device=device)
+    (inputs,) = _tensor(contract["args"], device)
 
     @torch.inference_mode()
     def call() -> torch.Tensor:
-        with torch.autocast(device_type=torch.device(device).type, enabled=False):
+        with torch.autocast(device_type=device, enabled=False):
             return model(inputs)
 
+    _, synchronize = _synchronizer(torch.device(device))
+
     def clock() -> float:
-        if device == "cuda":
-            torch.cuda.synchronize()
+        synchronize()
         return time.perf_counter()
 
     start = clock()
@@ -104,14 +89,16 @@ def native_timing(contract: dict, reference: str) -> dict:
         "number_per_run": measurement.number_per_run,
         "median_seconds": median(samples) / measurement.number_per_run,
         "max_absolute_error": (output - expected).abs().max().item(),
-        "output_check": "passed",
     }
 
 
 def release_gates(reports: dict) -> dict:
     """Keep incomplete controls distinct from passed release gates."""
     controls = [reports[f"identical-{index:02}"] for index in range(CONTROL_COUNT)]
-    complete = all(
+    false_keeps = "inconclusive"
+    if any(report["decision"] == "keep" for report in controls):
+        false_keeps = "failed"
+    elif all(
         len(report["trials"]) == SETTINGS["trials"]
         and report["output_error_policy"] == "enforced"
         and all(
@@ -119,54 +106,60 @@ def release_gates(reports: dict) -> dict:
             for trial in report["trials"]
         )
         for report in controls
-    )
+    ):
+        false_keeps = "passed"
     wrong = reports["incorrect"]
     checks = wrong.get("initial_checks", {})
     candidate_check = checks.get("candidate", {}).get("output_check")
-    return {
-        "zero_false_keeps": "failed"
-        if any(report["decision"] == "keep" for report in controls)
-        else "passed"
-        if complete
-        else "inconclusive",
-        "incorrect_output_rejected": "passed"
-        if wrong["decision"] == "discard"
+    rejection = "inconclusive"
+    if wrong["decision"] == "keep" or candidate_check == "passed":
+        rejection = "failed"
+    elif (
+        wrong["decision"] == "discard"
         and wrong["output_error_policy"] == "enforced"
         and checks.get("baseline", {}).get("output_check") == "passed"
         and candidate_check == "failed"
-        else "failed"
-        if wrong["decision"] == "keep" or candidate_check == "passed"
-        else "inconclusive",
-    }
+    ):
+        rejection = "passed"
+    return {"zero_false_keeps": false_keeps, "incorrect_output_rejected": rejection}
 
 
-def run_pack(destination: Path, device: str) -> dict:
+def main() -> None:
     """Run ten identical controls and four candidates, preserving every verdict."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    destination, device = args.output.resolve(), args.device
     script = Path(__file__).resolve()
     checkout = script.parents[2]
     if destination.is_relative_to(checkout):
         raise ValueError("Evidence must be outside the checkout.")
     destination.mkdir(parents=True, exist_ok=False)
     cuda_available = torch.cuda.is_available()
-    configuration = {
-        "device": device,
-        "platform": platform.platform(),
-        "python": sys.version,
-        "torch": str(torch.__version__),
-        "cuda": torch.version.cuda,
-        "cuda_available": cuda_available,
-        "device_name": torch.cuda.get_device_name() if device == "cuda" and cuda_available else platform.processor(),
-        "torch_config": torch.__config__.show(),
-        "revision": subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(),  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path]
-        "diff": subprocess.check_output(["git", "-C", str(checkout), "diff", "HEAD"], text=True),  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path]
-        "settings": SETTINGS,
-        "compiler_cache": "new directory shared by this pack; native compiled control runs before autoresearch",
-    }
-    write_json(destination / "configuration.json", configuration)
+    _write(
+        destination / "configuration.json",
+        {
+            "device": device,
+            "platform": platform.platform(),
+            "python": sys.version,
+            "torch": str(torch.__version__),
+            "cuda": torch.version.cuda,
+            "cuda_available": cuda_available,
+            "torch_config": torch.__config__.show(),
+            "revision": subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(),  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path]
+            "diff": subprocess.check_output(["git", "-C", str(checkout), "diff", "HEAD"], text=True),  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path]
+        },
+    )
     if device == "cuda" and not cuda_available:
         summary = {"cuda_gate": "unvalidated", "reason": "CUDA is unavailable."}
-        write_json(destination / "summary.json", summary)
-        return summary
+        _write(destination / "summary.json", summary)
+        print(json.dumps(summary))  # ruff: ignore[print]
+        return
+    torch.set_num_threads(1)
+    torch.set_default_dtype(torch.float32)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(destination / "inductor-cache")
     os.environ["TRITON_CACHE_DIR"] = str(destination / "triton-cache")
     if device == "cuda" and (nvidia_smi := shutil.which("nvidia-smi")):
@@ -182,39 +175,43 @@ def run_pack(destination: Path, device: str) -> dict:
         "check": {"absolute_error": {"max": 0}},
         "settings": SETTINGS,
     }
-    resnet = json.loads((script.parent / "workload.json").read_text())
+    resnet = json.loads((script.parent / "workload.json").read_text(encoding="utf-8"))
     resnet.update(model=f"{script.parent / 'models.py'}:baseline", **execution)
     resnet["settings"] = {**SETTINGS, **resnet["settings"]}
+    _write(destination / "toy.json", toy)
+    _write(destination / "resnet.json", resnet)
     reports, native = {}, {}
-    cases = [
-        *((f"identical-{index:02}", toy, toy["model"]) for index in range(CONTROL_COUNT)),
-        ("faster", toy, "torch.nn:ReLU"),
-        ("incorrect", toy, f"{script}:Wrong"),
-        ("compiled", toy, f"{script}:compiled"),
-        ("resnet-fusion", resnet, f"{script.parent / 'models.py'}:candidate"),
-    ]
-    for name, contract, candidate in cases:
-        contract_path = destination / f"{name}.json"
-        write_json(contract_path, contract)
+    cases = {
+        **dict.fromkeys((f"identical-{index:02}" for index in range(CONTROL_COUNT)), toy["model"]),
+        "faster": "torch.nn:ReLU",
+        "incorrect": "torch.nn:Sigmoid",
+        "compiled": f"{script}:compiled",
+        "resnet-fusion": f"{script.parent / 'models.py'}:candidate",
+    }
+    for name, candidate in cases.items():
+        contract, recipe = (resnet, "resnet.json") if name == "resnet-fusion" else (toy, "toy.json")
+        timings = {}
         if name in {"identical-00", "faster", "compiled", "resnet-fusion"}:
-            native[name] = {}
             for side, reference in (("before", contract["model"]), ("after", candidate)):
                 try:
-                    native[name][side] = native_timing(contract, reference)
+                    timings[side] = native_timing(contract, reference)
                 except Exception as error:  # ruff: ignore[blind-except] -- Retain failed compiler/device evidence.
-                    native[name][side] = {"error": f"{type(error).__name__}: {error}"}
-            write_json(destination / "native.json", native)
-        report = reports[name] = evaluate_model(contract_path, candidate_model=candidate, output=destination / name)
+                    timings[side] = {"error": f"{type(error).__name__}: {error}"}
+            native[name] = timings
+            _write(destination / "native.json", native)
+        report = reports[name] = evaluate_model(
+            destination / recipe, candidate_model=candidate, output=destination / name
+        )
         trials = report["trials"] + ([report["confirmation"]] if report["confirmation"] else [])
-        for side, timing in native.get(name, {}).items():
+        for side, timing in timings.items():
             latencies = [trial[side]["totals"]["latency"]["value"] for trial in trials]
             if latencies and all(latencies) and "median_seconds" in timing:
                 value = median(latencies)
                 timing["autoresearch_median_seconds"] = value
                 timing["relative_difference"] = abs(timing["median_seconds"] / value - 1)
                 timing["agreement"] = "within_20_percent" if timing["relative_difference"] <= 0.2 else "inconclusive"
-        if name in native:
-            write_json(destination / "native.json", native)
+        if timings:
+            _write(destination / "native.json", native)
         print(  # ruff: ignore[print]
             json.dumps({"case": name, "decision": report["decision"], "reasons": report["reasons"]}),
             flush=True,
@@ -224,19 +221,9 @@ def run_pack(destination: Path, device: str) -> dict:
         "cuda_gate": "unvalidated" if device != "cuda" else "measured",
         "decisions": {name: report["decision"] for name, report in reports.items()},
     }
-    write_json(destination / "summary.json", summary)
-    return summary
-
-
-def main() -> None:
-    """Run the fixed control pack on the selected device."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    summary = run_pack(args.output.resolve(), args.device)
+    _write(destination / "summary.json", summary)
     print(json.dumps(summary))  # ruff: ignore[print]
-    if any(value == "failed" for value in summary.get("release_gates", {}).values()):
+    if "failed" in summary["release_gates"].values():
         raise SystemExit(1)
 
 

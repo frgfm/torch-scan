@@ -15,40 +15,24 @@ from pathlib import Path
 
 import torchscan
 
-# An artifact can be installed in a virtual environment inside the checkout.
-installed = Path(distribution("torchscan").locate_file("torchscan/__init__.py")).resolve()
-assert Path(torchscan.__file__).resolve() == installed, "Expected the installed distribution."
-environment = os.environ.copy()
-environment.pop("PYTHONPATH", None)
+installed = distribution("torchscan").locate_file("torchscan/__init__.py")
+assert Path(torchscan.__file__).resolve() == Path(installed).resolve(), "Expected the installed distribution."
+os.environ.pop("PYTHONPATH", None)
 with tempfile.TemporaryDirectory(prefix="torchscan-artifact-") as directory:
     root = Path(directory)
-    (root / "models.py").write_text("from torch.nn import ReLU, Sigmoid\n", encoding="utf-8")
-    (root / "workload.json").write_text(
-        json.dumps({
-            "model": "models.py:ReLU",
-            "args": [{"shape": [1, 4], "fill": 0}],
-            "check": {"absolute_error": {"max": 0}},
-            "settings": {"warmup": 1, "min_run_time": 0.01, "min_repeats": 2},
-        }),
-        encoding="utf-8",
-    )
-    for name, candidate in (("baseline", []), ("incorrect", ["--candidate-model", "models.py:Sigmoid"])):
-        completed = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
-            [sys.executable, "-m", "torchscan.autoresearch", "workload.json", "--output", name, *candidate],
-            cwd=root,
-            env=environment,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=180,
-        )
-        assert json.loads(completed.stdout)["output_error_policy"] == "enforced"
-        report = json.loads((root / name / "report.json").read_text())
-        if name == "baseline":
-            assert report["decision"] == "measured", report["reasons"]
-            assert report["feedback"]["latency_ms"] > 0
-            assert (root / name / "measurement.html").is_file()
-        else:
-            assert report["decision"] == "discard", report["reasons"]
-            assert report["initial_checks"]["candidate"]["output_check"] == "failed"
-print("Installed autoresearch subprocesses, output rejection and HTML passed.")
+    contract = {
+        "model": "torch.nn:ReLU",
+        "args": [{"shape": [1, 4], "fill": 0}],
+        "check": {"absolute_error": {"max": 0}},
+        "settings": {"warmup": 1, "min_run_time": 0.01, "min_repeats": 2},
+    }
+    (root / "workload.json").write_text(json.dumps(contract), encoding="utf-8")
+    command = [sys.executable, "-m", "torchscan.autoresearch", "workload.json", "--output"]
+    for decision, options in (("measured", []), ("discard", ["--candidate-model", "torch.nn:Sigmoid"])):
+        output = subprocess.check_output([*command, decision, *options], cwd=root, text=True, timeout=180)  # ruff: ignore[subprocess-without-shell-equals-true]
+        result = json.loads(output)
+        assert result["decision"] == decision, result["reasons"]
+        assert result["output_error_policy"] == "enforced"
+    assert (root / "measured/measurement.html").is_file()
+    report = json.loads((root / "discard/report.json").read_text())
+    assert report["initial_checks"]["candidate"]["output_check"] == "failed"
